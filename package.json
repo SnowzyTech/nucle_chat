@@ -1,0 +1,23 @@
+{
+  "name": "nutricare-chat-socket",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone WebSocket fan-out server for Nutricare CRM chat.",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "serve": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "ws": "^8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5"
+  }
+}
