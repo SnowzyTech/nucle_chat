@@ -10,6 +10,8 @@ const TOKEN_SECRET = process.env.CHAT_SOCKET_TOKEN_SECRET ?? "";
 const PUBLISH_SECRET = process.env.CHAT_SOCKET_PUBLISH_SECRET ?? "";
 const MAX_PUBLISH_BYTES = 1_000_000;
 const HEARTBEAT_MS = 30_000;
+const MAX_TYPING_RECIPIENTS = 200;
+const TYPING_MIN_INTERVAL_MS = 1_000;
 
 if (!TOKEN_SECRET || !PUBLISH_SECRET) {
   console.error(
@@ -21,6 +23,8 @@ if (!TOKEN_SECRET || !PUBLISH_SECRET) {
 interface AuthedSocket extends WebSocket {
   userId: string;
   isAlive: boolean;
+  /** Timestamp of the last accepted typing frame, for per-socket throttling. */
+  lastTypingAt: number;
 }
 
 // The whole routing table: userId -> live sockets (one per open tab/device).
@@ -34,6 +38,24 @@ type PublishPayload = {
   message: unknown;
 };
 
+/** Send one pre-serialized frame to every live socket of the given users. */
+function sendTo(userIds: Iterable<string>, frame: string): void {
+  for (const userId of userIds) {
+    const sockets = userSockets.get(userId);
+    if (!sockets) continue;
+    for (const socket of sockets) {
+      if (socket.readyState === WebSocket.OPEN) socket.send(frame);
+    }
+  }
+}
+
+/** Send to every connected socket — used for presence, which is not per-thread. */
+function broadcast(frame: string): void {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) client.send(frame);
+  }
+}
+
 function fanout(payload: PublishPayload): void {
   if (!Array.isArray(payload.recipientUserIds)) return;
   const frame = JSON.stringify({
@@ -41,13 +63,51 @@ function fanout(payload: PublishPayload): void {
     conversationId: payload.conversationId,
     message: payload.message,
   });
-  for (const userId of payload.recipientUserIds) {
-    const sockets = userSockets.get(userId);
-    if (!sockets) continue;
-    for (const socket of sockets) {
-      if (socket.readyState === WebSocket.OPEN) socket.send(frame);
-    }
+  sendTo(payload.recipientUserIds, frame);
+}
+
+/**
+ * Relay an ephemeral typing hint. The client supplies the recipient list (it
+ * got the member ids from the app when the thread loaded), but `userId` is
+ * stamped from the authenticated socket — a client can never claim to be
+ * someone else. Worst case abuse is a phantom "typing…", and the per-socket
+ * throttle keeps it from being a fan-out amplifier.
+ */
+function relayTyping(socket: AuthedSocket, raw: unknown): void {
+  if (typeof raw !== "object" || raw === null) return;
+  const msg = raw as {
+    type?: unknown;
+    conversationId?: unknown;
+    recipientUserIds?: unknown;
+    typing?: unknown;
+  };
+  if (msg.type !== "typing") return;
+  if (typeof msg.conversationId !== "string" || !msg.conversationId) return;
+  if (!Array.isArray(msg.recipientUserIds)) return;
+
+  // Throttle "started" frames only. A "stopped" frame is terminal and rare, and
+  // dropping it is exactly what leaves a stuck "typing…" on the other screen.
+  const typing = msg.typing !== false;
+  if (typing) {
+    const now = Date.now();
+    if (now - socket.lastTypingAt < TYPING_MIN_INTERVAL_MS) return;
+    socket.lastTypingAt = now;
   }
+
+  const recipients = msg.recipientUserIds
+    .filter((id): id is string => typeof id === "string")
+    .slice(0, MAX_TYPING_RECIPIENTS);
+  if (recipients.length === 0) return;
+
+  sendTo(
+    recipients,
+    JSON.stringify({
+      type: "typing",
+      conversationId: msg.conversationId,
+      userId: socket.userId,
+      typing,
+    })
+  );
 }
 
 const server = http.createServer((req, res) => {
@@ -109,8 +169,10 @@ wss.on("connection", (ws, req) => {
 
   socket.userId = claims.userId;
   socket.isAlive = true;
+  socket.lastTypingAt = 0;
 
   let set = userSockets.get(socket.userId);
+  const cameOnline = !set || set.size === 0;
   if (!set) {
     set = new Set();
     userSockets.set(socket.userId, set);
@@ -120,16 +182,37 @@ wss.on("connection", (ws, req) => {
   socket.on("pong", () => {
     socket.isAlive = true;
   });
-  // Clients are receive-only for now; ignore anything they send.
-  socket.on("message", () => {});
+  socket.on("message", (data) => {
+    try {
+      relayTyping(socket, JSON.parse(data.toString()));
+    } catch {
+      // ignore malformed frames
+    }
+  });
   socket.on("close", () => {
     const sockets = userSockets.get(socket.userId);
     if (!sockets) return;
     sockets.delete(socket);
-    if (sockets.size === 0) userSockets.delete(socket.userId);
+    // Only go offline when the LAST tab/device closes.
+    if (sockets.size === 0) {
+      userSockets.delete(socket.userId);
+      broadcast(
+        JSON.stringify({ type: "presence.update", userId: socket.userId, online: false })
+      );
+    }
   });
 
+  // Seed this socket with who's already online, then tell everyone else about
+  // this user — but only on their first connection, not every extra tab.
+  socket.send(
+    JSON.stringify({ type: "presence.snapshot", userIds: [...userSockets.keys()] })
+  );
   socket.send(JSON.stringify({ type: "connected" }));
+  if (cameOnline) {
+    broadcast(
+      JSON.stringify({ type: "presence.update", userId: socket.userId, online: true })
+    );
+  }
 });
 
 // Heartbeat: drop sockets that stopped responding to pings.

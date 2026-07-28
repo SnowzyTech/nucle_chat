@@ -23,7 +23,39 @@ client  ──(WS, ?token=…)──►  chat-socket  ◄──(POST /publish, s
   excluded by the app).
 - **Routing by userId, not rooms:** membership lives in the app's DB; embedding
   it here would duplicate that authority. Sending the recipient list per publish
-  keeps this server stateless and trivially correct.
+  keeps this server stateless and trivially correct. This is also why direct
+  messages needed no change here — a DM is just a conversation with two
+  recipients.
+
+## Frames
+
+**Server → client**
+
+| `type` | Payload | When |
+|---|---|---|
+| `connected` | — | Right after a successful handshake |
+| `presence.snapshot` | `{ userIds: string[] }` | On connect: everyone currently online |
+| `presence.update` | `{ userId, online }` | A user's first socket opens / last socket closes |
+| `message.created` | `{ conversationId, message }` | Forwarded from the app's `/publish` |
+| `typing` | `{ conversationId, userId, typing }` | Relayed from another client |
+
+**Client → server** — only one frame is accepted:
+
+```json
+{ "type": "typing", "conversationId": "…", "recipientUserIds": ["…"], "typing": true }
+```
+
+The client supplies the recipients (it received the member ids with the thread),
+but the outgoing `userId` is stamped from the **authenticated socket**, so a
+client cannot type as somebody else. Frames are throttled to one per second per
+socket and the recipient list is capped, so the relay can't be used to amplify.
+Typing is deliberately not routed through the Next app — it would cost a DB
+round-trip per keystroke burst for a hint that expires in seconds.
+
+Presence is derived from the connection table itself (`userSockets` *is* the
+online set) and broadcast to all connected sockets — right at internal-CRM
+scale. There is no `lastSeen`: offline simply shows no dot, which keeps a DB
+write off the disconnect path.
 
 ## Run
 
